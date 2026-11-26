@@ -49,5 +49,16 @@
   Delete "$LOCALAPPDATA\aion2dps\uninstall.exe"
   Delete "$LOCALAPPDATA\aion2dps\aion2dps.exe"
 
+  ; In-app updates (/UPDATE) relaunch the app with /R. Leave a one-shot
+  ; marker beside the exe so the new version can show the overlay even when
+  ; the previous version did not pass /ARGS --updated (v0.3.15 and earlier
+  ; only passed /P /UPDATE /R). The app deletes this file on start.
+  ${If} $UpdateMode = 1
+    Push $1
+    FileOpen $1 "$INSTDIR\relaunch-after-update" w
+    FileClose $1
+    Pop $1
+  ${EndIf}
+
   Pop $0
 !macroend

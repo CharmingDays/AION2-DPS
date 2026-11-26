@@ -15,6 +15,14 @@
 //! Not tauri-plugin-updater: that needs a signing key pair, a signed
 //! `latest.json` and a changed release process. Here the SHA-256 in
 //! SHA256SUMS.txt (from the same release) guards the download instead.
+//!
+//! The installer is started with `/P /UPDATE /R /ARGS --updated`. `/R`
+//! relaunches the new exe; `/ARGS` is how Tauri's NSIS template forwards
+//! arguments to that relaunch, so the app can show the overlay even when
+//! "Start in tray" is on. The installer also writes a one-shot
+//! `relaunch-after-update` marker beside the exe, so a relaunch from an
+//! older app version that did not pass `/ARGS` still shows the overlay.
+//! Regular and Windows-startup launches are unchanged.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -569,19 +577,51 @@ fn install_inner(app: &AppHandle, version: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Passed through the NSIS installer's `/ARGS` so a post-update relaunch
+/// shows the overlay instead of honoring "Start in tray". Must not contain
+/// `/`; NSIS GetOptions would treat that as another installer flag.
+pub const RELAUNCH_ARG: &str = "--updated";
+
+/// One-shot file the NSIS `/UPDATE` hook writes beside the installed exe.
+/// Must match `src-tauri/windows/hooks.nsh`.
+pub const RELAUNCH_MARKER: &str = "relaunch-after-update";
+
+/// If the installer left [`RELAUNCH_MARKER`] in `dir`, delete it and return true.
+pub fn take_relaunch_marker_in(dir: &Path) -> bool {
+    let marker = dir.join(RELAUNCH_MARKER);
+    if !marker.is_file() {
+        return false;
+    }
+    let _ = fs::remove_file(&marker);
+    true
+}
+
+/// Like [`take_relaunch_marker_in`], using the directory of this exe.
+pub fn take_relaunch_marker() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(take_relaunch_marker_in))
+        .unwrap_or(false)
+}
+
 /// Tauri's NSIS installer: `/P` progress bar only, `/UPDATE` update in place,
-/// `/R` start the app again when done (the same flags tauri-plugin-updater uses).
+/// `/R` start the app again when done, `/ARGS` plus [`RELAUNCH_ARG`] so that
+/// relaunch shows the overlay. `/ARGS` must stay last among the installer
+/// flags so everything after it is the exe's arguments (the same flags
+/// tauri-plugin-updater uses, plus the relaunch arg).
+const INSTALLER_ARGS: [&str; 5] = ["/P", "/UPDATE", "/R", "/ARGS", RELAUNCH_ARG];
+
 fn start_installer(setup: &Path) -> Result<(), String> {
-    const ARGS: [&str; 3] = ["/P", "/UPDATE", "/R"];
-    match Command::new(setup).args(ARGS).spawn() {
+    match Command::new(setup).args(INSTALLER_ARGS).spawn() {
         Ok(_) => Ok(()),
         // 740: the installer asks for admin rights; let Windows show its prompt.
         Err(err) if err.raw_os_error() == Some(740) => {
             tracing::info!(target: "update", "installer needs elevation; asking Windows");
             let quoted = setup.display().to_string().replace('\'', "''");
             let mut ps = Command::new("powershell.exe");
+            let list = INSTALLER_ARGS.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(",");
             ps.args(["-NoProfile", "-NonInteractive", "-Command"])
-                .arg(format!("Start-Process -FilePath '{quoted}' -ArgumentList '/P','/UPDATE','/R' -Verb RunAs"));
+                .arg(format!("Start-Process -FilePath '{quoted}' -ArgumentList {list} -Verb RunAs"));
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -656,6 +696,26 @@ mod tests {
         ] {
             assert!(!is_allowed_download_host(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn update_installer_relaunches_with_the_show_overlay_arg() {
+        assert_eq!(INSTALLER_ARGS, ["/P", "/UPDATE", "/R", "/ARGS", RELAUNCH_ARG]);
+        assert!(!RELAUNCH_ARG.contains('/'), "NSIS would split /ARGS at a slash");
+        assert_eq!(INSTALLER_ARGS[INSTALLER_ARGS.len() - 2], "/ARGS");
+    }
+
+    #[test]
+    fn a_relaunch_marker_is_consumed_once() {
+        let dir = std::env::temp_dir().join(format!("aion2dps-relaunch-marker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!take_relaunch_marker_in(&dir));
+        fs::write(dir.join(RELAUNCH_MARKER), b"").unwrap();
+        assert!(take_relaunch_marker_in(&dir));
+        assert!(!dir.join(RELAUNCH_MARKER).exists());
+        assert!(!take_relaunch_marker_in(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

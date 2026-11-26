@@ -9,7 +9,9 @@
 //!
 //! With "Start in tray" on (the default), launching the app only adds the
 //! tray icon; the overlay opens from the tray, or by itself if packet
-//! capture fails at launch so the Npcap or admin notice is seen.
+//! capture fails at launch so the Npcap or admin notice is seen. A relaunch
+//! after an in-app update (`--updated`) opens the overlay instead, so the
+//! user lands back in the app; Windows startup still uses `--start-hidden`.
 //!
 //! Event alerts fire in the meter and overlay pages and are shown in a small
 //! toast window over the game: the top center of the primary monitor unless
@@ -87,35 +89,47 @@ struct Args {
     browser: bool,
     debug_targets: bool,
     start_hidden: bool,
+    /// Set when the NSIS installer relaunches the app after "Update now".
+    updated: bool,
 }
 
 impl Args {
     fn parse() -> Self {
-        let mut args = Self {
+        let args = Self {
             port: web::DEFAULT_PORT,
             demo: false,
             no_overlay: false,
             browser: false,
             debug_targets: false,
             start_hidden: false,
+            updated: false,
         };
-        let mut iter = env::args().skip(1);
+        Self::from_args(env::args().skip(1), args)
+    }
+
+    fn from_args<I, S>(iter: I, mut args: Self) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut iter = iter.into_iter();
         while let Some(arg) = iter.next() {
-            match arg.as_str() {
+            match arg.as_ref() {
                 "--start-hidden" => args.start_hidden = true,
                 "--demo" => args.demo = true,
                 "--no-overlay" => args.no_overlay = true,
                 "--browser" => args.browser = true,
+                updater::RELAUNCH_ARG => args.updated = true,
                 target_debug::FLAG => args.debug_targets = true,
                 "--port" => {
                     args.port = iter
                         .next()
-                        .and_then(|value| value.parse().ok())
+                        .and_then(|value| value.as_ref().parse().ok())
                         .unwrap_or(web::DEFAULT_PORT);
                 }
                 "--help" | "-h" => {
                     println!(
-                        "aion2dps\n\n  --port <n>        localhost port (default {})\n  --demo            show sample combat instead of capturing\n  --no-overlay      do not open the always-on-top overlay; open the detailed meter window\n                    instead, or nothing but the browser page when used with --browser\n  --browser         open the detailed page in the default browser\n  --debug-targets   log raw packets around unnamed targets to {}\n                    (same as setting {}=1)\n",
+                        "aion2dps\n\n  --port <n>        localhost port (default {})\n  --demo            show sample combat instead of capturing\n  --no-overlay      do not open the always-on-top overlay; open the detailed meter window\n                    instead, or nothing but the browser page when used with --browser\n  --browser         open the detailed page in the default browser\n  --debug-targets   log raw packets around unnamed targets to {}\n                    (same as setting {}=1)\n  --updated         used after an in-app update: show the overlay even if Start in tray is on\n",
                         web::DEFAULT_PORT,
                         target_debug::default_path().display(),
                         target_debug::ENV_VAR
@@ -131,6 +145,32 @@ impl Args {
     /// No app window at all: the browser page is the only view.
     fn windowless(&self) -> bool {
         self.no_overlay && self.browser
+    }
+
+    /// Hide to the tray at launch: Windows startup (`--start-hidden`), or
+    /// "Start in tray" on a normal launch. A post-update relaunch
+    /// (`--updated`) shows the overlay instead. `--start-hidden` still wins
+    /// if both are set, so Start with Windows stays in the tray.
+    fn launch_in_tray(&self, start_in_tray: bool) -> bool {
+        self.start_hidden || (start_in_tray && !self.demo && !self.no_overlay && !self.updated)
+    }
+}
+
+#[cfg(test)]
+impl Args {
+    fn from_list(list: &[&str]) -> Self {
+        Self::from_args(
+            list.iter().copied(),
+            Self {
+                port: web::DEFAULT_PORT,
+                demo: false,
+                no_overlay: false,
+                browser: false,
+                debug_targets: false,
+                start_hidden: false,
+                updated: false,
+            },
+        )
     }
 }
 
@@ -1410,7 +1450,12 @@ fn init_logging() {
 fn main() {
     init_logging();
 
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // Consumed even when `--start-hidden` wins, so a later normal launch
+    // does not unexpectedly show the overlay.
+    if updater::take_relaunch_marker() {
+        args.updated = true;
+    }
     let (names_path, sessions_dir, alerts_path) = if args.demo {
         (monster_names::demo_path(), sessions::demo_dir(), alerts::demo_path())
     } else {
@@ -1437,8 +1482,9 @@ fn main() {
     let windowless = args.windowless();
     let no_overlay = args.no_overlay;
     // "Start in tray" (Config > General) keeps a normal launch in the tray too.
-    // Not in --demo, where the sample overlay is the point.
-    let start_hidden = args.start_hidden || (state.start_in_tray() && !args.demo && !no_overlay);
+    // Not in --demo, where the sample overlay is the point, and not after an
+    // in-app update (`--updated`), so the overlay comes back into view.
+    let start_hidden = args.launch_in_tray(state.start_in_tray());
     let mut builder = tauri::Builder::default();
     if !args.demo {
         // Must be the first plugin. Launching aion2dps again (Start menu,
@@ -1650,5 +1696,38 @@ mod tests {
         for label in [METER, HISTORY, "toast-0", "toast-7"] {
             assert!(!is_overlay(label), "{label}");
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_args_tests {
+    use super::*;
+
+    #[test]
+    fn start_in_tray_hides_a_normal_launch() {
+        assert!(Args::from_list(&[]).launch_in_tray(true));
+        assert!(!Args::from_list(&[]).launch_in_tray(false));
+    }
+
+    #[test]
+    fn windows_startup_stays_in_the_tray() {
+        assert!(Args::from_list(&["--start-hidden"]).launch_in_tray(true));
+        assert!(Args::from_list(&["--start-hidden"]).launch_in_tray(false));
+    }
+
+    #[test]
+    fn a_post_update_relaunch_shows_the_overlay() {
+        assert!(!Args::from_list(&[updater::RELAUNCH_ARG]).launch_in_tray(true));
+        assert!(!Args::from_list(&[updater::RELAUNCH_ARG]).launch_in_tray(false));
+    }
+
+    #[test]
+    fn start_hidden_wins_over_a_post_update_flag() {
+        assert!(Args::from_list(&["--start-hidden", updater::RELAUNCH_ARG]).launch_in_tray(true));
+    }
+
+    #[test]
+    fn demo_still_opens_the_overlay() {
+        assert!(!Args::from_list(&["--demo"]).launch_in_tray(true));
     }
 }
