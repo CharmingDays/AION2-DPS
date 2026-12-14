@@ -1436,9 +1436,36 @@ fn show_page(app: &AppHandle, label: &str, page: &str, title: &str) -> tauri::Re
     Ok(())
 }
 
-/// Windows that get no snapshots while hidden. The cube window always does:
-/// it shows itself from them.
-const SKIP_WHEN_HIDDEN: [&str; 3] = [OVERLAY, METER, HISTORY];
+/// An unchanged snapshot is still resent this often to the overlay and meter, so
+/// their clocks and timed hints keep moving while nothing is happening.
+const IDLE_REFRESH: Duration = Duration::from_secs(1);
+
+/// On screen and not minimized. A window that is not gets no snapshots and a
+/// fresh one when shown.
+fn window_shown(window: &WebviewWindow) -> bool {
+    window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false)
+}
+
+/// The named top-level fields of a snapshot, for a window that reads only those.
+fn live_slice(payload: &serde_json::Value, keys: &[&str]) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for key in keys {
+        if let Some(value) = payload.get(*key) {
+            out.insert((*key).to_string(), value.clone());
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
+/// What the cube alert window reads: its alerts, its look and the on/off switch.
+fn cube_slice(payload: &serde_json::Value) -> serde_json::Value {
+    let mut out = live_slice(payload, &["cube_alerts", "toast_styles", "alerts_sound"]);
+    let enabled = payload.pointer("/settings/hidden_cube_alerts").cloned();
+    if let (Some(enabled), Some(map)) = (enabled, out.as_object_mut()) {
+        map.insert("settings".into(), serde_json::json!({ "hidden_cube_alerts": enabled }));
+    }
+    out
+}
 
 /// Write queued boss-fight sessions off the snapshot / capture path.
 fn persist_auto_saves(app: &AppHandle, state: &Arc<AppState>) {
@@ -1468,6 +1495,8 @@ fn push_snapshots(app: AppHandle, state: Arc<AppState>, windowless: bool) {
         .name("aion2dps-push".into())
         .spawn(move || {
             let mut popup = aion2dps::boss_popup::BossPopup::default();
+            // What the overlay and meter were last sent, and when.
+            let mut sent: HashMap<String, (serde_json::Value, Instant)> = HashMap::new();
             loop {
                 let live = state.live(now_ms());
                 persist_auto_saves(&app, &state);
@@ -1483,15 +1512,37 @@ fn push_snapshots(app: AppHandle, state: Arc<AppState>, windowless: bool) {
                 if popup.observe(&keys, !windowless && state.pop_up_on_boss(), hidden) {
                     let _ = app.emit("boss-show", ());
                 }
-                // The UI only: `live()` above still ticks the fight, history and
-                // boss detection whatever is shown. Hidden overlay / meter /
-                // history windows skip it and get a fresh one when shown.
+                // The UI only: live() above still ticks the fight, history and boss
+                // detection whatever is shown. Each window gets only what it reads:
+                // the overlay and meter the whole snapshot (not while hidden or
+                // minimized, and not again while it is unchanged), the buff bar and
+                // the cube alert their slice. No other window listens.
                 let payload = serde_json::to_value(&live).unwrap_or_default();
+                let buffs = live_slice(&payload, &["buffs", "buff_settings", "toast_styles"]);
+                let cube = cube_slice(&payload);
                 for (label, window) in app.webview_windows() {
-                    if SKIP_WHEN_HIDDEN.contains(&label.as_str()) && !window.is_visible().unwrap_or(true) {
-                        continue;
+                    match label.as_str() {
+                        OVERLAY | METER => {
+                            if !window_shown(&window) {
+                                sent.remove(&label);
+                                continue;
+                            }
+                            let repeat = sent
+                                .get(&label)
+                                .is_some_and(|(last, at)| *last == payload && at.elapsed() < IDLE_REFRESH);
+                            if !repeat {
+                                sent.insert(label.clone(), (payload.clone(), Instant::now()));
+                                let _ = app.emit_to(label.as_str(), "live", &payload);
+                            }
+                        }
+                        BUFFS => {
+                            let _ = app.emit_to(label.as_str(), "live", &buffs);
+                        }
+                        CUBE => {
+                            let _ = app.emit_to(label.as_str(), "live", &cube);
+                        }
+                        _ => {}
                     }
-                    let _ = app.emit_to(label.as_str(), "live", &payload);
                 }
                 if windowless {
                     state.take_pet_toasts();
@@ -1816,6 +1867,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn buff_and_cube_windows_get_only_their_slice_of_a_snapshot() {
+        let payload = serde_json::json!({
+            "meter": { "players": [1, 2, 3] },
+            "buffs": { "player": [] },
+            "buff_settings": { "enabled": true },
+            "toast_styles": { "buffs": {} },
+            "cube_alerts": [],
+            "settings": { "hidden_cube_alerts": false, "reset_after_secs": 30 },
+        });
+        let buffs = live_slice(&payload, &["buffs", "buff_settings", "toast_styles"]);
+        assert_eq!(buffs.as_object().unwrap().len(), 3);
+        assert!(buffs.get("meter").is_none());
+        let cube = cube_slice(&payload);
+        assert_eq!(cube["settings"], serde_json::json!({ "hidden_cube_alerts": false }));
+        assert!(cube.get("meter").is_none());
+        assert!(cube.get("cube_alerts").is_some());
+    }
 
     #[test]
     fn only_the_overlay_rect_is_remembered() {

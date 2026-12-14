@@ -35,5 +35,6 @@
     });
   }
   window.meterBridge.subscribe((data) => { last = data; if (Date.now() >= test) render(); });
-  setInterval(() => bar.tick(), 100);
+  // The countdown only needs a few redraws a second; none while the window is hidden.
+  setInterval(() => { if (!document.hidden) bar.tick(); }, 250);
 })();

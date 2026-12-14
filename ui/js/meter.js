@@ -3,6 +3,8 @@
   const { esc, short, full, clock, pct, rate, fightState, debugNote, UNKNOWN } = window.fmt;
   const bridge = window.meterBridge;
   const $ = (id) => document.getElementById(id);
+  // Pushes arrive several times a second: update the rows in place instead of rebuilding them.
+  const setHtml = window.domPatch.html;
   const RECENT_ROWS = 40;
   const VIEW_KEY = 'aion2dps.meter.view';
   const heals = window.healShare;
@@ -78,13 +80,13 @@
     $('group-row').hidden = !players.length;
     if (!players.length) {
       $('players-sub').textContent = 'No hits yet';
-      body.innerHTML = `<tr class="empty-row"><td colspan="${stagger ? 8 : 7}">No hits yet. Damage is read from game packets, not from memory.</td></tr>`;
+      setHtml(body, `<tr class="empty-row"><td colspan="${stagger ? 8 : 7}">No hits yet. Damage is read from game packets, not from memory.</td></tr>`);
       return;
     }
     const targets = m.targets_shown === 1 ? '1 target' : `${m.targets_shown} targets`;
     $('players-sub').textContent = `${players.length} ${players.length === 1 ? 'player' : 'players'} \u00b7 ${targets}`;
     const top = Math.max(1, players[0].damage);
-    body.innerHTML = players.map((p, i) => {
+    setHtml(body, players.map((p, i) => {
       const cls = [nameClass(p.name, p.you), p.id === selected ? 'sel' : ''].filter(Boolean).join(' ');
       return `<tr class="${cls}" data-id="${p.id}">
         <td class="rank">${i + 1}</td>
@@ -96,7 +98,7 @@
         <td class="dim stag" title="Estimated stagger points">${sv.points(p.stagger, full) || '\u2014'}</td>
         <td><span class="share"><i style="width:${Math.round((p.damage / top) * 1000) / 10}%"></i></span></td>
       </tr>`;
-    }).join('');
+    }).join(''));
     const hits = players.reduce((n, p) => n + p.hits, 0);
     const crits = players.reduce((n, p) => n + p.crits, 0);
     $('foot-total').textContent = short(m.encounter_damage);
@@ -129,11 +131,11 @@
     $('group-row').hidden = !rows.length;
     if (!rows.length) {
       $('players-sub').textContent = 'No healing yet';
-      body.innerHTML = '<tr class="empty-row"><td colspan="7">No healing recorded yet. Only players with healing are listed.</td></tr>';
+      setHtml(body, '<tr class="empty-row"><td colspan="7">No healing recorded yet. Only players with healing are listed.</td></tr>');
       return;
     }
     $('players-sub').textContent = `${rows.length} ${rows.length === 1 ? 'healer' : 'healers'}`;
-    body.innerHTML = rows.map((h, i) => {
+    setHtml(body, rows.map((h, i) => {
       const cls = [nameClass(h.name, h.you), h.id === selected ? 'sel' : '', 'heal'].filter(Boolean).join(' ');
       return `<tr class="${cls}" data-id="${h.id}">
         <td class="rank">${i + 1}</td>
@@ -145,7 +147,7 @@
         <td class="stag"></td>
         <td><span class="share heal-share"><i style="width:${h.width}%"></i></span></td>
       </tr>`;
-    }).join('');
+    }).join(''));
     $('foot-total').textContent = short(m.encounter_heal || 0);
     $('foot-dps').textContent = short(m.encounter_hps || 0);
     $('foot-crit').textContent = '';
@@ -157,9 +159,9 @@
       who.textContent = name || 'Select a player';
       who.className = 'sub';
       ['h-total', 'h-hps', 'h-share'].forEach((id) => { $(id).textContent = '—'; });
-      $('heal-skills').innerHTML = '<div class="empty">No healing recorded yet</div>';
+      setHtml($('heal-skills'), '<div class="empty">No healing recorded yet</div>');
       $('heal-feed-head').textContent = 'Heal feed';
-      $('heal-feed').innerHTML = '';
+      setHtml($('heal-feed'), '');
       return;
     }
     who.textContent = healer.name;
@@ -170,7 +172,7 @@
     $('h-share').textContent = pct(healer.pct, 0);
     const skills = healer.skills || [];
     const top = Math.max(1, skills.length ? skills[0].heal : 1);
-    $('heal-skills').innerHTML = skills.length ? skills.map((s) => `
+    setHtml($('heal-skills'), skills.length ? skills.map((s) => `
       <div class="skill heal-skill" title="Skill ${s.id}">
         <div class="skill-top">
           <span class="skill-name">${esc(s.name)}${s.hot ? '<span class="tag hot">HoT</span>' : ''}</span>
@@ -178,12 +180,12 @@
           <span class="skill-pct">${healer.heal > 0 ? pct(s.heal / healer.heal, 0) : '—'}</span>
         </div>
         <div class="skill-bar heal-bar"><i style="width:${Math.round((s.heal / top) * 1000) / 10}%"></i></div>
-      </div>`).join('') : '<div class="empty">No healing recorded yet</div>';
+      </div>`).join('') : '<div class="empty">No healing recorded yet</div>');
     $('heal-feed-head').textContent = `Heal feed (healer: ${healer.name})`;
     const rows = heals.feed(m.recent, healer.id);
-    $('heal-feed').innerHTML = rows.length ? rows.map((r) => `
+    setHtml($('heal-feed'), rows.length ? rows.map((r) => `
       <li><span class="tag heal-tag">HEAL</span><span class="feed-skill" title="Skill ${r.skill}">${esc(r.skill_name)}${r.dot ? ' \u00b7 tick' : ''}</span><span class="heal-amount">+${full(r.amount)}</span></li>`).join('')
-      : '<li class="empty">No healing recorded yet</li>';
+      : '<li class="empty">No healing recorded yet</li>');
   }
 
   function paintSkillType() {
@@ -241,8 +243,8 @@
       who.textContent = 'Select a player';
       who.className = 'sub';
       ['t-damage', 't-hits', 't-crit', 't-back'].forEach((id) => { $(id).textContent = '—'; });
-      $('extras').innerHTML = '';
-      $('skills').innerHTML = '<div class="empty">Select a player in the table.</div>';
+      setHtml($('extras'), '');
+      setHtml($('skills'), '<div class="empty">Select a player in the table.</div>');
       return;
     }
     if (player) renderSkills(player);
@@ -250,7 +252,7 @@
       who.textContent = subject.name;
       who.className = `sub ${nameClass(subject.name, subject.you)}`;
       ['t-damage', 't-hits', 't-crit', 't-back'].forEach((id) => { $(id).textContent = '—'; });
-      $('extras').innerHTML = '';
+      setHtml($('extras'), '');
     }
     const { names, dmg, healsMap } = skillMapsFor(player, healer);
     const rows = abilityShare.combine([dmg], [healsMap], [], [0], names);
@@ -261,7 +263,7 @@
       const empty = type === 'stagger'
         ? 'No stagger attributed to this player\'s skills.'
         : 'No skills recorded.';
-      $('skills').innerHTML = `<div class="empty">${empty}</div>`;
+      setHtml($('skills'), `<div class="empty">${empty}</div>`);
       return;
     }
     const valueOf = (r) => (type === 'stagger' ? r.stagger : (r.damage || r.heal || r.stagger));
@@ -269,7 +271,7 @@
     const denom = type === 'stagger'
       ? (player && player.stagger) || all.reduce((s, r) => s + r.stagger, 0)
       : all.reduce((s, r) => s + (r.damage || (type === 'all' ? r.heal : 0)), 0);
-    $('skills').innerHTML = all.map((s) => {
+    setHtml($('skills'), all.map((s) => {
       const val = valueOf(s);
       const amount = type === 'stagger' ? (sv.points(s.stagger, full) || '—')
         : s.damage ? short(s.damage) : s.heal ? short(s.heal) : sv.points(s.stagger, full);
@@ -291,7 +293,7 @@
         <div class="skill-bar${s.heal && !s.damage ? ' heal-bar' : ''}"><i style="width:${Math.round((val / top) * 1000) / 10}%"></i></div>
         <div class="skill-meta">${meta}</div>
       </div>`;
-    }).join('');
+    }).join(''));
   }
 
   function renderSkills(player) {
@@ -301,8 +303,8 @@
       who.textContent = 'Select a player';
       who.className = 'sub';
       ['t-damage', 't-hits', 't-crit', 't-back'].forEach((id) => { $(id).textContent = '—'; });
-      $('extras').innerHTML = '';
-      list.innerHTML = '<div class="empty">Select a player in the table.</div>';
+      setHtml($('extras'), '');
+      setHtml(list, '<div class="empty">Select a player in the table.</div>');
       return;
     }
     who.textContent = player.name;
@@ -312,13 +314,13 @@
     $('t-hits').textContent = full(player.hits);
     $('t-crit').textContent = rate(player.crits, player.hits);
     $('t-back').textContent = rate(player.backs, player.hits);
-    $('extras').innerHTML = `<span>DPS <b>${short(player.dps)}</b></span><span>Heal <b>${short(player.heal)}</b></span><span>Taken <b>${short(player.taken)}</b></span><span>Miss <b>${player.misses}</b></span><span>Resist <b>${player.resists}</b></span>${player.stagger > 0 ? `<span title="Estimated stagger points">Stagger <b>${sv.points(player.stagger, full)}</b></span>` : ''}`;
+    setHtml($('extras'), `<span>DPS <b>${short(player.dps)}</b></span><span>Heal <b>${short(player.heal)}</b></span><span>Taken <b>${short(player.taken)}</b></span><span>Miss <b>${player.misses}</b></span><span>Resist <b>${player.resists}</b></span>${player.stagger > 0 ? `<span title="Estimated stagger points">Stagger <b>${sv.points(player.stagger, full)}</b></span>` : ''}`);
     if (!player.skills.length) {
-      list.innerHTML = '<div class="empty">No skills recorded.</div>';
+      setHtml(list, '<div class="empty">No skills recorded.</div>');
       return;
     }
     const top = Math.max(1, player.skills[0].damage);
-    list.innerHTML = player.skills.map((s) => `
+    setHtml(list, player.skills.map((s) => `
       <div class="skill" title="Skill ${s.id}">
         <div class="skill-top">
           <span class="skill-name">${esc(s.name)}${s.dot ? '<span class="tag">DoT</span>' : ''}</span>
@@ -327,29 +329,29 @@
         </div>
         <div class="skill-bar"><i style="width:${Math.round((s.damage / top) * 1000) / 10}%"></i></div>
         <div class="skill-meta">${full(s.hits)} hits \u00b7 crit ${rate(s.crits, s.hits)} \u00b7 back ${rate(s.backs, s.hits)} \u00b7 perfect ${rate(s.perfects, s.hits)} \u00b7 double ${rate(s.doubles, s.hits)}${s.stagger > 0 ? ` \u00b7 <span class="stag-meta" title="Estimated stagger points">stagger ${sv.points(s.stagger, full)}</span>` : ''}</div>
-      </div>`).join('');
+      </div>`).join(''));
   }
 
   function renderRecent(m) {
     const body = $('recent');
     const rows = m.recent.filter((r) => selected == null || r.actor_id === selected || r.taken).slice(0, RECENT_ROWS);
     if (!rows.length) {
-      body.innerHTML = '<tr class="empty-row"><td colspan="4">—</td></tr>';
+      setHtml(body, '<tr class="empty-row"><td colspan="4">—</td></tr>');
       return;
     }
-    body.innerHTML = rows.map((r) => {
+    setHtml(body, rows.map((r) => {
       const tags = [r.crit && '<span class="tag crit">crit</span>', r.dot && '<span class="tag">dot</span>', r.taken && '<span class="tag">taken</span>', r.heal && '<span class="tag">heal</span>'].filter(Boolean).join('');
       return `<tr><td class="${nameClass(r.actor, r.you)}">${esc(r.actor)}</td><td title="Skill ${r.skill}">${esc(r.skill_name)}</td><td>${full(r.amount)}</td><td>${tags}</td></tr>`;
-    }).join('');
+    }).join(''));
   }
 
   function renderHistory(pulls) {
     const body = $('history');
     if (!pulls.length) {
-      body.innerHTML = '<tr class="empty-row"><td colspan="5">Finished pulls are kept here, one row per unit.</td></tr>';
+      setHtml(body, '<tr class="empty-row"><td colspan="5">Finished pulls are kept here, one row per unit.</td></tr>');
       return;
     }
-    body.innerHTML = pulls.map((row) => `<tr><td>${new Date(row.ended_ms).toLocaleTimeString()}</td><td class="${nameClass(row.name, false)}">${esc(row.name)}</td><td>${short(row.damage)}</td><td>${short(row.dps)}</td><td>${clock(row.duration_ms)}</td></tr>`).join('');
+    setHtml(body, pulls.map((row) => `<tr><td>${new Date(row.ended_ms).toLocaleTimeString()}</td><td class="${nameClass(row.name, false)}">${esc(row.name)}</td><td>${short(row.damage)}</td><td>${short(row.dps)}</td><td>${clock(row.duration_ms)}</td></tr>`).join(''));
   }
 
   function renderCapture(c) {
@@ -417,8 +419,8 @@
     const stagCol = !!stagger && !healing;
     const headings = (healing ? HEAL_HEADINGS : DAMAGE_HEADINGS).map((h) => `<th>${h}</th>`);
     headings.splice(6, 0, '<th class="stag" title="Estimated stagger points">STAGGER</th>');
-    $('players-headings').innerHTML = headings.join('');
-    $('players-cols').innerHTML = `${COLS}${stagCol ? '<col class="c-stag">' : ''}<col class="c-share">`;
+    setHtml($('players-headings'), headings.join(''));
+    setHtml($('players-cols'), `${COLS}${stagCol ? '<col class="c-stag">' : ''}<col class="c-share">`);
     $('players-table').classList.toggle('has-stagger', stagCol);
     renderStagger(stagger);
     if (healing) renderHealers(m);

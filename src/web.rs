@@ -51,6 +51,7 @@ static FILES: &[(&str, &str, &[u8])] = &[
     ("/css/notify.css", CSS, include_bytes!("../ui/css/notify.css")),
     ("/js/bridge.js", JS, include_bytes!("../ui/js/bridge.js")),
     ("/js/format.js", JS, include_bytes!("../ui/js/format.js")),
+    ("/js/dom-patch.js", JS, include_bytes!("../ui/js/dom-patch.js")),
     ("/js/naming.js", JS, include_bytes!("../ui/js/naming.js")),
     ("/js/boss-lock.js", JS, include_bytes!("../ui/js/boss-lock.js")),
     ("/js/session-save.js", JS, include_bytes!("../ui/js/session-save.js")),

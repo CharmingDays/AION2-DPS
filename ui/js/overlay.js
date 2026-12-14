@@ -7,6 +7,8 @@
   const { esc, short, clock, fightState, debugNote, UNKNOWN } = window.fmt;
   const bridge = window.meterBridge;
   const $ = (id) => document.getElementById(id);
+  // Pushes arrive several times a second: update the rows in place instead of rebuilding them.
+  const setHtml = window.domPatch.html;
   const cubes = window.cubeAlert.create($('cube-alert'));
 
   // Match src/overlay_layout.rs (DESIGN_WIDTH / rem floor / row pitch).
@@ -189,14 +191,14 @@
       youIdx >= 0 ? youIdx : null,
       playerColors.readYouColor(),
     );
-    box.innerHTML = shown.map((p) => {
+    setHtml(box, shown.map((p) => {
       const cls = ['row'];
       if (p.you) cls.push('you');
       if (p.name === UNKNOWN) cls.push('unknown');
       const width = Math.round((p.damage / top) * 1000) / 10;
       const pi = players.indexOf(p);
       const color = palette[pi] || playerColors.UNKNOWN_COLOR;
-      return `<div class="${cls.join(' ')}" style="--pc:${color}">
+      return `<div class="${cls.join(' ')}" data-id="${p.id}" style="--pc:${color}">
         <span class="rank">${pi + 1}</span>
         <span class="name">${esc(p.name)}${p.heal > 0 ? `<b class="heal-badge">${heals.badge(p.heal, short)}</b>` : ''}</span>
         <span class="dmg">${short(p.damage)}</span>
@@ -204,7 +206,7 @@
         <span class="pct">${Math.round(p.pct * 100)}%</span>
         <span class="bar"><i style="width:${width}%"></i></span>
       </div>`;
-    }).join('');
+    }).join(''));
   }
 
   function renderHeals(box, m, f, data) {
@@ -224,13 +226,13 @@
       youIdx >= 0 ? youIdx : null,
       playerColors.readYouColor(),
     );
-    box.innerHTML = shown.map((h) => {
+    setHtml(box, shown.map((h) => {
       const cls = ['row', 'heal'];
       if (h.you) cls.push('you');
       if (h.name === UNKNOWN) cls.push('unknown');
       const hi = rows.indexOf(h);
       const color = palette[hi] || playerColors.UNKNOWN_COLOR;
-      return `<div class="${cls.join(' ')}" style="--pc:${color}">
+      return `<div class="${cls.join(' ')}" data-id="${h.id}" style="--pc:${color}">
         <span class="rank">${hi + 1}</span>
         <span class="name">${esc(h.name)}</span>
         <span class="dmg">${short(h.heal)}</span>
@@ -238,7 +240,7 @@
         <span class="pct">${Math.round(h.pct * 100)}%</span>
         <span class="bar"><i style="width:${h.width}%"></i></span>
       </div>`;
-    }).join('');
+    }).join(''));
   }
 
   /**
@@ -419,7 +421,7 @@
   // mouseenter). Top bar + EDGE_PX border stay interactive; holding the mouse
   // keeps capture so a drag can leave the bar.
   const EDGE_PX = 8;
-  const POINTER_MS = 33;
+  const POINTER_MS = 100;
 
   function measureTopBar() {
     const el = $('hit-top');
