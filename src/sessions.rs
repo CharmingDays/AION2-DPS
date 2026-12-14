@@ -40,6 +40,9 @@ pub const FOLDER: &str = "sessions";
 pub const DEMO_FOLDER: &str = "sessions-demo";
 /// The history lists at most this many files, newest first.
 pub const LIST_LIMIT: usize = 500;
+/// At most this many saved sessions are kept. Saving another deletes the
+/// oldest ones first, so the count never goes past it.
+pub const MAX_SAVED_SESSIONS: usize = 30;
 pub const MAX_ID_CHARS: usize = 96;
 /// Cap on a custom session name (characters, not bytes).
 pub const MAX_NAME_CHARS: usize = 60;
@@ -276,8 +279,10 @@ fn file(dir: &Path, id: &str) -> Result<PathBuf, Error> {
     }
 }
 
-/// Write the session under a new id and return the id.
+/// Write the session under a new id and return the id. Oldest sessions are
+/// deleted first so that at most [`MAX_SAVED_SESSIONS`] remain afterwards.
 pub fn save(dir: &Path, session: &Session) -> Result<String, Error> {
+    make_room(dir);
     let base = format!("{}-{}", stamp(session.started_at), slug(&session.target.label));
     let id = (1..1000)
         .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
@@ -291,20 +296,55 @@ pub fn save(dir: &Path, session: &Session) -> Result<String, Error> {
     Ok(id)
 }
 
-/// Newest first. Only the newest [`LIST_LIMIT`] files are read, and a file
-/// that is not a session is skipped.
-pub fn list(dir: &Path) -> Vec<Summary> {
+/// The ids of the `.json` files in `dir` whose names are valid ids.
+fn file_ids(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut ids: Vec<String> = entries
+    entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
             let id = name.strip_suffix(".json")?;
             valid_id(id).then(|| id.to_string())
         })
+        .collect()
+}
+
+/// Delete the oldest saved sessions until fewer than [`MAX_SAVED_SESSIONS`]
+/// are left, so the session about to be written fits under the cap. Oldest
+/// means the earliest fight start (`started_at`), then the id. A file that
+/// is not a readable session is not counted or deleted.
+fn make_room(dir: &Path) {
+    let mut saved: Vec<(i64, String)> = file_ids(dir)
+        .into_iter()
+        .filter_map(|id| {
+            let bytes = std::fs::read(dir.join(format!("{id}.json"))).ok()?;
+            let summary = serde_json::from_slice::<Summary>(&bytes)
+                .ok()
+                .filter(|summary| supported(summary.schema_version))?;
+            Some((summary.started_at, id))
+        })
         .collect();
+    if saved.len() < MAX_SAVED_SESSIONS {
+        return;
+    }
+    saved.sort_unstable();
+    let excess = saved.len() - MAX_SAVED_SESSIONS + 1;
+    for (_, id) in saved.into_iter().take(excess) {
+        match delete(dir, &id) {
+            Ok(()) => tracing::info!(
+                "deleted the oldest saved session {id} to keep at most {MAX_SAVED_SESSIONS} sessions"
+            ),
+            Err(err) => tracing::warn!("could not delete the oldest saved session {id}: {err}"),
+        }
+    }
+}
+
+/// Newest first. Only the newest [`LIST_LIMIT`] files are read, and a file
+/// that is not a session is skipped.
+pub fn list(dir: &Path) -> Vec<Summary> {
+    let mut ids = file_ids(dir);
     ids.sort_unstable_by(|a, b| b.cmp(a));
     ids.truncate(LIST_LIMIT);
     let mut list: Vec<Summary> = ids
@@ -1274,6 +1314,35 @@ mod tests {
         assert_eq!(loaded.actors, ["ImVayne"]);
         assert_eq!(loaded.players[0].total, 700);
         assert_eq!(loaded.events.iter().map(|e| e.1).collect::<Vec<_>>(), [0, 0, 0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_past_the_cap_deletes_the_oldest_sessions() {
+        let dir = temp_dir("cap");
+        let base = 1_700_000_000_000;
+        let ids: Vec<String> = (0..MAX_SAVED_SESSIONS as i64)
+            .map(|n| save(&dir, &sample(base + n * 60_000, "Boss")).unwrap())
+            .collect();
+        assert_eq!(list(&dir).len(), MAX_SAVED_SESSIONS);
+
+        let newest = save(&dir, &sample(base + 3_600_000, "Boss")).unwrap();
+        let left: Vec<String> = list(&dir).into_iter().map(|s| s.id).collect();
+        assert_eq!(left.len(), MAX_SAVED_SESSIONS);
+        assert!(!left.contains(&ids[0]), "the oldest session is gone");
+        assert!(left.contains(&ids[1]));
+        assert!(left.contains(&newest));
+
+        // More than the cap already there: one save trims down to the cap.
+        for n in 0..5 {
+            let extra = sample(base + (100 + n) * 60_000, "Extra");
+            let id = format!("{}-extra-{n}", stamp(extra.started_at));
+            std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec(&extra).unwrap()).unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), "keep").unwrap();
+        save(&dir, &sample(base + 7_200_000, "Boss")).unwrap();
+        assert_eq!(list(&dir).len(), MAX_SAVED_SESSIONS);
+        assert!(dir.join("notes.txt").exists(), "files that are not sessions stay");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
