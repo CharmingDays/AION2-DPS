@@ -4,7 +4,9 @@
 //! hides the windows and keeps the process alive in the tray. When "Open
 //! automatically when Aion 2 is detected" is on, a lightweight poll of process
 //! names (no game interaction) shows the overlay again only on the transition
-//! from not-running to running.
+//! from not-running to running. When the game goes from running to
+//! not-running, the overlay (and meter/history) is hidden into the tray the
+//! same way, unless it is already waiting there; the process keeps running.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -115,7 +117,30 @@ fn ensure_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Poll process names. Opens the overlay only on not-running → running while waiting.
+/// What the game watcher does on one poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchAction {
+    None,
+    /// Game started while waiting in the tray: show the overlay.
+    Open,
+    /// Game exited while the overlay was shown: hide into the tray.
+    Hide,
+}
+
+/// Open only on not-running → running while waiting and auto-open is on;
+/// hide only on running → not-running while not already waiting in the tray.
+fn watch_action(was_running: bool, running: bool, waiting: bool, open_when_aion2: bool) -> WatchAction {
+    if open_when_aion2 && waiting && !was_running && running {
+        WatchAction::Open
+    } else if was_running && !running && !waiting {
+        WatchAction::Hide
+    } else {
+        WatchAction::None
+    }
+}
+
+/// Poll process names. Opens the overlay only on not-running → running while
+/// waiting; hides it into the tray on running → not-running.
 pub fn start_watcher(app: AppHandle, state: Arc<AppState>) {
     thread::Builder::new()
         .name("aion2dps-game-watch".into())
@@ -124,15 +149,42 @@ pub fn start_watcher(app: AppHandle, state: Arc<AppState>) {
             loop {
                 thread::sleep(POLL);
                 let running = game_process::aion2_running();
-                let should_open = state.open_when_aion2()
-                    && app.state::<TrayWatch>().waiting()
-                    && !was_running
-                    && running;
-                if should_open {
-                    let _ = app.emit("tray-show", ());
+                let waiting = app.state::<TrayWatch>().waiting();
+                match watch_action(was_running, running, waiting, state.open_when_aion2()) {
+                    WatchAction::Open => {
+                        let _ = app.emit("tray-show", ());
+                    }
+                    // Window and tray work happens on the main thread in main's listener.
+                    WatchAction::Hide => {
+                        let _ = app.emit("game-exit-hide", ());
+                    }
+                    WatchAction::None => {}
                 }
                 was_running = running;
             }
         })
         .expect("game watch thread");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_only_on_game_start_while_waiting() {
+        assert_eq!(watch_action(false, true, true, true), WatchAction::Open);
+        assert_eq!(watch_action(false, true, true, false), WatchAction::None);
+        assert_eq!(watch_action(false, true, false, true), WatchAction::None);
+        assert_eq!(watch_action(true, true, true, true), WatchAction::None);
+    }
+
+    #[test]
+    fn hides_only_on_game_exit_when_not_already_in_the_tray() {
+        assert_eq!(watch_action(true, false, false, true), WatchAction::Hide);
+        assert_eq!(watch_action(true, false, false, false), WatchAction::Hide);
+        assert_eq!(watch_action(true, false, true, true), WatchAction::None);
+        // Game never running, or still running: nothing.
+        assert_eq!(watch_action(false, false, false, true), WatchAction::None);
+        assert_eq!(watch_action(true, true, false, true), WatchAction::None);
+    }
 }

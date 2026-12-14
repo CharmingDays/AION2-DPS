@@ -5,7 +5,9 @@
 //! Closing the overlay keeps the app in the system tray when "Minimize to
 //! tray when overlay is closed" is on (the default). A process-name poll
 //! (no game interaction) shows the overlay again when `AION2.exe` starts, if
-//! "Open automatically when Aion 2 is detected" is on.
+//! "Open automatically when Aion 2 is detected" is on, and hides the overlay
+//! (and meter/history) into the tray when `AION2.exe` exits, unless it is
+//! already waiting in the tray. The process keeps running either way.
 //!
 //! With "Start in tray" on (the default), launching the app only adds the
 //! tray icon; the overlay opens from the tray, or by itself if packet
@@ -1766,6 +1768,18 @@ fn main() {
             let show_handle = handle.clone();
             handle.listen("tray-show", move |_| {
                 reveal_overlay(&show_handle, false);
+            });
+            let exit_handle = handle.clone();
+            handle.listen("game-exit-hide", move |_| {
+                // The game closed: hide into the tray like closing the overlay does.
+                if exit_handle.state::<tray_watch::TrayWatch>().waiting() {
+                    return;
+                }
+                save_overlay_rect(&exit_handle);
+                match tray_watch::hide_to_tray(&exit_handle) {
+                    Ok(()) => tracing::info!(target: "overlay", "AION 2 exited; hid the overlay into the tray"),
+                    Err(err) => tracing::warn!(target: "overlay", "AION 2 exited; could not hide to the tray: {err}"),
+                }
             });
             if start_hidden {
                 // After the tray-show listener, so an early failure is not missed.
