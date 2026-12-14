@@ -72,6 +72,96 @@ const TOAST_WIDTH: f64 = 520.0;
 const TOAST_MARGIN: f64 = 36.0;
 /// The meter and the overlay both fire each alert; the second copy is dropped.
 const TOAST_DEDUP: Duration = Duration::from_secs(5);
+/// Toast windows are labeled toast-<n>; the placer is toast-placer.
+const TOAST_PREFIX: &str = "toast-";
+/// How often the toast watchdog looks for leftover toast windows.
+const TOAST_WATCH_EVERY: Duration = Duration::from_secs(10);
+/// Extra time a toast window gets past its toasts' own display times before the
+/// watchdog destroys it: covers the imminent hold (until the event starts plus
+/// 2 s), the leave animation, a hovered toast pausing, and slow machines.
+const TOAST_WATCH_MARGIN: Duration = Duration::from_secs(120);
+/// An imminent toast stays until its event starts (30 s before) plus 2 s.
+const TOAST_IMMINENT_HOLD: Duration = Duration::from_secs(32);
+/// Default display time of a toast without its own hideMs (notify.js HIDE_MS).
+const TOAST_DEFAULT_HIDE: Duration = Duration::from_secs(8);
+
+/// toast-<n>: a screen toast window, not the placer (toast-placer).
+fn is_toast_window(label: &str) -> bool {
+    label.strip_prefix(TOAST_PREFIX).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// How long one toast may keep its window open: its display time plus, for an
+/// imminent toast, the hold until its event starts. None for a sticky toast.
+fn toast_stay(toast: &serde_json::Value) -> Option<Duration> {
+    if toast["sticky"].as_bool() == Some(true) {
+        return None;
+    }
+    let hide = toast["hideMs"]
+        .as_f64()
+        .filter(|ms| *ms > 0.0)
+        .map(Duration::from_secs_f64)
+        .unwrap_or(TOAST_DEFAULT_HIDE);
+    let hold = if toast["kind"].as_str() == Some("imminent") { TOAST_IMMINENT_HOLD } else { Duration::ZERO };
+    Some(hide + hold)
+}
+
+/// Destroy a toast window for good. close() only asks the window to close,
+/// and a toast window that did not go away stayed as a hidden WebView2 process.
+fn destroy_toast_window(app: &AppHandle, label: &str) {
+    if let Some(window) = app.get_webview_window(label) {
+        if let Err(err) = window.destroy() {
+            tracing::warn!(target: "toast", label, "could not destroy the toast window: {err}");
+        }
+    }
+}
+
+/// Safety net for toast windows that outlived their toasts or that no lane
+/// uses any more: destroy them, so their WebView2 processes do not pile up.
+fn sweep_toast_windows(app: &AppHandle) {
+    let toasts = app.state::<Toasts>();
+    let mut doomed: Vec<String> = Vec::new();
+    {
+        let mut lanes = toasts.lanes.lock().unwrap();
+        let now = Instant::now();
+        for lane in lanes.values_mut() {
+            let Some(label) = lane.window.clone() else { continue };
+            if app.get_webview_window(&label).is_none() {
+                lane.window = None;
+                continue;
+            }
+            if lane.sticky {
+                continue;
+            }
+            let Some(since) = lane.since else { continue };
+            if now.duration_since(since) > lane.budget + TOAST_WATCH_MARGIN {
+                tracing::warn!(target: "toast", label, "toast window outlived its toasts; destroying it");
+                doomed.push(label);
+                lane.window = None;
+                lane.pending.clear();
+            }
+        }
+        let referenced: HashSet<String> = lanes.values().filter_map(|lane| lane.window.clone()).collect();
+        for label in app.webview_windows().keys() {
+            if is_toast_window(label) && !referenced.contains(label) {
+                tracing::warn!(target: "toast", label, "orphaned toast window; destroying it");
+                doomed.push(label.clone());
+            }
+        }
+    }
+    for label in doomed {
+        destroy_toast_window(app, &label);
+    }
+}
+
+fn start_toast_watchdog(app: AppHandle) {
+    let spawned = thread::Builder::new().name("aion2dps-toast-watch".into()).spawn(move || loop {
+        thread::sleep(TOAST_WATCH_EVERY);
+        sweep_toast_windows(&app);
+    });
+    if let Err(err) = spawned {
+        tracing::warn!("could not start the toast watchdog: {err}");
+    }
+}
 /// The overlay's logical minimum size; a restored size never goes below it.
 const OVERLAY_MIN: (f64, f64) = aion2dps::overlay_layout::MIN_SIZE;
 /// The overlay's rect is written this long after the last move or resize.
@@ -419,6 +509,15 @@ struct Lane {
     style: Option<ToastStyle>,
     /// The window's logical size, as the page last measured it.
     size: (f64, f64),
+    /// When this lane's current toast activity began: when its window was
+    /// opened, or when a toast last arrived for it, whichever is later.
+    since: Option<Instant>,
+    /// How long this lane's toasts may stay, summed over the toasts sent since
+    /// the activity began. The watchdog destroys the window once this plus a
+    /// margin has passed.
+    budget: Duration,
+    /// A toast that stays until dismissed went to this lane's window.
+    sticky: bool,
 }
 
 impl Toasts {
@@ -479,20 +578,39 @@ fn deliver(app: &AppHandle, toasts: &Toasts, mut toast: serde_json::Value) -> ta
     toast["place"] = place.into();
     let key = toast["key"].clone();
     let width = TOAST_WIDTH * f64::from(style.scale) / 100.0;
-    let (open, label) = {
+    let (open, label, stale) = {
         let mut lanes = toasts.lanes.lock().unwrap();
         let lane = lanes.entry(lane_key).or_default();
-        lane.pending.push(toast);
+        let mut stale = None;
+        lane.pending.push(toast.clone());
         lane.style = Some(style.clone());
-        if lane.window.as_ref().is_some_and(|label| app.get_webview_window(label).is_some()) {
-            (true, lane.window.clone().unwrap_or_default())
+        let stay = toast_stay(&toast);
+        let live = lane.window.as_ref().filter(|label| app.get_webview_window(label).is_some()).cloned();
+        let (open, label) = if let Some(label) = live {
+            // Restart the clock, keeping whatever the earlier toasts still had.
+            let now = Instant::now();
+            let left = lane.since.map_or(Duration::ZERO, |since| lane.budget.saturating_sub(now.duration_since(since)));
+            lane.since = Some(now);
+            lane.budget = left + stay.unwrap_or_default();
+            lane.sticky |= stay.is_none();
+            (true, label)
         } else {
-            let label = format!("toast-{}", toasts.seq.fetch_add(1, Ordering::Relaxed));
+            // A lane window that is gone, or one still closing under its old label.
+            stale = lane.window.take();
+            let label = format!("{TOAST_PREFIX}{}", toasts.seq.fetch_add(1, Ordering::Relaxed));
             lane.window = Some(label.clone());
             lane.size = (width, 80.0);
+            lane.since = Some(Instant::now());
+            lane.budget = stay.unwrap_or_default();
+            lane.sticky = stay.is_none();
             (false, label)
-        }
+        };
+        (open, label, stale)
     };
+    // Destroyed outside the lane lock.
+    if let Some(old) = stale {
+        destroy_toast_window(app, &old);
+    }
     // The same toast in another lane (an upcoming alert that turns imminent
     // somewhere else) leaves that one.
     let _ = app.emit(TOAST_DROP, serde_json::json!({ "key": key, "keep": label }));
@@ -631,7 +749,9 @@ fn toast_done(window: WebviewWindow, toasts: State<'_, Toasts>) {
         lane.window = None;
     }
     drop(lanes);
-    let _ = window.close();
+    if let Err(err) = window.destroy() {
+        tracing::warn!(target: "toast", "could not destroy the toast window: {err}");
+    }
 }
 
 /// Config > Toasts & pop-ups. New toasts use it; the cube window moves when it next shows.
@@ -1656,6 +1776,7 @@ fn main() {
             tray_watch::start_watcher(handle.clone(), state.clone());
             std::thread::spawn(migrate::run);
             updater::start_background(handle.clone());
+            start_toast_watchdog(handle.clone());
             push_snapshots(handle, state, windowless);
             Ok(())
         })
