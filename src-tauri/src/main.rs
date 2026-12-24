@@ -960,7 +960,7 @@ fn open_in_browser(dashboard: State<'_, Dashboard>) {
 /// uses this on right-click so left-click can still hide to the tray.
 #[tauri::command]
 fn quit_app(app: AppHandle) {
-    tracing::info!(target: "overlay", "quitting from the overlay close button (right-click)");
+    tray_watch::set_exit_reason("right-click on the overlay close button");
     app.exit(0);
 }
 
@@ -1408,8 +1408,9 @@ fn is_overlay(label: &str) -> bool {
 fn close_overlay_to_tray(app: &AppHandle, api: &tauri::CloseRequestApi) {
     api.prevent_close();
     save_overlay_rect(app);
-    if let Err(err) = tray_watch::hide_to_tray(app) {
+    if let Err(err) = tray_watch::hide_to_tray(app, "the overlay was closed") {
         tracing::warn!("could not hide to the tray: {err}");
+        tray_watch::set_exit_reason("hiding to the tray failed");
         app.exit(0);
     }
 }
@@ -1766,7 +1767,7 @@ fn main() {
                         close_overlay_to_tray(app, api);
                     } else {
                         // Same full-quit path as quit_app and the tray Quit item.
-                        tracing::info!(target: "overlay", "quitting because the overlay was closed");
+                        tray_watch::set_exit_reason("the overlay was closed and minimize to tray is off");
                         app.exit(0);
                     }
                 }
@@ -1781,6 +1782,7 @@ fn main() {
                 Err(err) => {
                     eprintln!("could not listen on 127.0.0.1:{wanted_port} ({err})");
                     tracing::error!("could not listen on 127.0.0.1:{wanted_port}: {err}");
+                    tracing::info!(target: "overlay", "exited: the localhost port could not be opened");
                     std::process::exit(1);
                 }
             };
@@ -1803,7 +1805,7 @@ fn main() {
             }
             if start_hidden {
                 // No window is built yet, so nothing flashes on screen.
-                tray_watch::hide_to_tray(&handle)?;
+                tray_watch::hide_to_tray(&handle, "started in the tray")?;
             } else if !no_overlay {
                 if let Err(err) = build_overlay(&handle) {
                     tracing::warn!("overlay window is unavailable: {err}");
@@ -1827,9 +1829,8 @@ fn main() {
                     return;
                 }
                 save_overlay_rect(&exit_handle);
-                match tray_watch::hide_to_tray(&exit_handle) {
-                    Ok(()) => tracing::info!(target: "overlay", "AION 2 exited; hid the overlay into the tray"),
-                    Err(err) => tracing::warn!(target: "overlay", "AION 2 exited; could not hide to the tray: {err}"),
+                if let Err(err) = tray_watch::hide_to_tray(&exit_handle, "AION 2 exited") {
+                    tracing::warn!(target: "overlay", "AION 2 exited; could not hide to the tray: {err}");
                 }
             });
             if start_hidden {
@@ -1854,12 +1855,20 @@ fn main() {
     app.run(move |app, event| {
         // Keep the localhost server alive for as long as the app runs.
         let _ = &runtime;
-        if let RunEvent::ExitRequested { api, code, .. } = event {
-            // Any way of quitting: keep the overlay's last rect.
-            save_overlay_rect(app);
-            if windowless && code.is_none() {
-                api.prevent_exit();
+        match event {
+            RunEvent::ExitRequested { api, code, .. } => {
+                // Any way of quitting: keep the overlay's last rect.
+                save_overlay_rect(app);
+                if windowless && code.is_none() {
+                    api.prevent_exit();
+                }
             }
+            // Every normal quit ends here, whatever started it.
+            RunEvent::Exit => {
+                let reason = tray_watch::exit_reason().unwrap_or("no quit was requested by the app");
+                tracing::info!(target: "overlay", "exited: {reason}");
+            }
+            _ => {}
         }
     });
 }

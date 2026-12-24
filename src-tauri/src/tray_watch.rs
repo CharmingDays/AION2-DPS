@@ -39,8 +39,22 @@ impl TrayWatch {
     }
 }
 
+/// Why the app last decided to quit, for the "exited" line logged on tauri::RunEvent::Exit.
+static EXIT_REASON: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// Remember why the app is about to quit. Call right before an exit.
+pub fn set_exit_reason(reason: &'static str) {
+    *EXIT_REASON.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+}
+
+/// The reason set by a caller before quitting, if any.
+pub fn exit_reason() -> Option<&'static str> {
+    *EXIT_REASON.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Hide the overlay (and meter/history if open) and keep a tray icon with Quit.
-pub fn hide_to_tray(app: &AppHandle) -> tauri::Result<()> {
+/// Logs why the overlay went into the tray.
+pub fn hide_to_tray(app: &AppHandle, reason: &str) -> tauri::Result<()> {
     let tray = app.state::<TrayWatch>();
     tray.set_waiting(true);
     ensure_tray(app)?;
@@ -49,6 +63,7 @@ pub fn hide_to_tray(app: &AppHandle) -> tauri::Result<()> {
             let _ = window.hide();
         }
     }
+    tracing::info!(target: "overlay", "hid into the tray: {reason}");
     Ok(())
 }
 
@@ -95,6 +110,7 @@ fn ensure_tray(app: &AppHandle) -> tauri::Result<()> {
                 let _ = app.emit("tray-show", ());
             }
             "quit" => {
+                set_exit_reason("Quit chosen on the tray icon");
                 app.exit(0);
             }
             _ => {}

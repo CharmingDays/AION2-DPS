@@ -572,6 +572,7 @@ fn install_inner(app: &AppHandle, version: &str) -> Result<(), String> {
     thread::spawn(move || {
         // Let the reply reach the page, then quit so no file stays locked.
         thread::sleep(Duration::from_millis(600));
+        crate::tray_watch::set_exit_reason("installing an update");
         app.exit(0);
     });
     Ok(())
