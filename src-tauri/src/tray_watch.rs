@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aion2dps::game_process;
 use aion2dps::state::AppState;
@@ -155,6 +155,75 @@ fn watch_action(was_running: bool, running: bool, waiting: bool, open_when_aion2
     }
 }
 
+/// No counted combat damage for this long hides the app into the tray.
+pub const COMBAT_IDLE_HIDE: Duration = Duration::from_secs(60);
+const IDLE_POLL: Duration = Duration::from_secs(2);
+
+/// Tracks whether the app's windows are showing, to time combat silence.
+#[derive(Default)]
+pub struct CombatIdle {
+    /// When a meter window was last seen going from hidden to shown.
+    shown_since: Option<Instant>,
+}
+
+impl CombatIdle {
+    /// One poll. "shown" is whether the overlay, meter or history is on
+    /// screen. Hide once no counted damage has landed for
+    /// COMBAT_IDLE_HIDE, counted from the later of that damage and when
+    /// the windows were last shown, so showing them again while still idle
+    /// gives another full minute instead of hiding at once. Only while AION 2
+    /// runs and capture works, so the Npcap notice is not hidden away.
+    pub fn poll(
+        &mut self,
+        now: Instant,
+        shown: bool,
+        game_running: bool,
+        capture_ok: bool,
+        since_combat: Option<Duration>,
+    ) -> bool {
+        if !shown {
+            self.shown_since = None;
+            return false;
+        }
+        let shown_since = *self.shown_since.get_or_insert(now);
+        if !game_running || !capture_ok {
+            return false;
+        }
+        let shown_for = now.saturating_duration_since(shown_since);
+        since_combat.map_or(shown_for, |idle| idle.min(shown_for)) >= COMBAT_IDLE_HIDE
+    }
+}
+
+/// Poll every two seconds and ask main (on its thread) to hide into the tray
+/// after COMBAT_IDLE_HIDE without combat.
+pub fn start_combat_idle_watch(app: AppHandle, state: Arc<AppState>) {
+    thread::Builder::new()
+        .name("aion2dps-combat-idle".into())
+        .spawn(move || {
+            let mut idle = CombatIdle::default();
+            let start_ms = aion2dps::demo::now_ms();
+            loop {
+                thread::sleep(IDLE_POLL);
+                let now = Instant::now();
+                // Before any counted damage, count from app start, so an
+                // overlay shown at launch with no combat yet hides after a minute.
+                let since_ms = aion2dps::demo::now_ms() - state.last_combat_ms().unwrap_or(start_ms);
+                let since_combat = Some(Duration::from_millis(since_ms.max(0) as u64));
+                let shown = !app.state::<TrayWatch>().waiting()
+                    && ["overlay", "meter", "history"].iter().any(|label| {
+                        app.get_webview_window(label).is_some_and(|w| {
+                            w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
+                        })
+                    });
+                let capture_ok = state.with_capture(|c| c.running && c.error.is_none() && !c.npcap_admin_only);
+                if idle.poll(now, shown, game_process::aion2_running_cached(), capture_ok, since_combat) {
+                    let _ = app.emit("combat-idle-hide", ());
+                }
+            }
+        })
+        .expect("combat idle thread");
+}
+
 /// Poll process names. Opens the overlay only on not-running → running while
 /// waiting; hides it into the tray on running → not-running.
 pub fn start_watcher(app: AppHandle, state: Arc<AppState>) {
@@ -192,6 +261,45 @@ mod tests {
         assert_eq!(watch_action(false, true, true, false), WatchAction::None);
         assert_eq!(watch_action(false, true, false, true), WatchAction::None);
         assert_eq!(watch_action(true, true, true, true), WatchAction::None);
+    }
+
+    #[test]
+    fn combat_idle_hides_after_a_minute_without_combat_while_shown() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut idle = CombatIdle::default();
+        // Shown at launch, no combat yet: hides one minute after launch.
+        assert!(!idle.poll(t0, true, true, true, Some(s(0))));
+        assert!(!idle.poll(t0 + s(59), true, true, true, Some(s(59))));
+        assert!(idle.poll(t0 + s(60), true, true, true, Some(s(60))));
+        // Recent combat keeps it shown.
+        assert!(!idle.poll(t0 + s(70), true, true, true, Some(s(5))));
+    }
+
+    #[test]
+    fn combat_idle_waits_a_full_minute_after_being_shown_again() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut idle = CombatIdle::default();
+        assert!(!idle.poll(t0, true, true, true, Some(s(300))));
+        assert!(idle.poll(t0 + s(60), true, true, true, Some(s(360))));
+        // Hidden in the tray: nothing to do.
+        assert!(!idle.poll(t0 + s(62), false, true, true, Some(s(362))));
+        // Shown again by the user while still idle: stays for a minute.
+        assert!(!idle.poll(t0 + s(90), true, true, true, Some(s(390))));
+        assert!(!idle.poll(t0 + s(149), true, true, true, Some(s(449))));
+        assert!(idle.poll(t0 + s(150), true, true, true, Some(s(450))));
+    }
+
+    #[test]
+    fn combat_idle_leaves_it_alone_without_the_game_or_capture() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut idle = CombatIdle::default();
+        assert!(!idle.poll(t0, true, false, true, Some(s(600))));
+        assert!(!idle.poll(t0 + s(120), true, false, true, Some(s(720))));
+        assert!(!idle.poll(t0 + s(122), true, true, false, Some(s(722))));
+        assert!(idle.poll(t0 + s(124), true, true, true, Some(s(724))));
     }
 
     #[test]

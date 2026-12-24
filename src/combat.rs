@@ -546,6 +546,9 @@ pub struct Combat {
     mode: TargetMode,
     first_ms: Option<i64>,
     last_ms: Option<i64>,
+    /// When the latest counted damage landed, kept after the fight is archived
+    /// (unlike last_ms). The desktop shell hides into the tray after a long silence.
+    last_combat_ms: Option<i64>,
     /// Latest death of a target in this fight.
     death_ms: Option<i64>,
     active_ms: i64,
@@ -616,6 +619,7 @@ impl Combat {
             mode: TargetMode::Current,
             first_ms: None,
             last_ms: None,
+            last_combat_ms: None,
             death_ms: None,
             active_ms: 0,
             reset_after_ms: ENCOUNTER_IDLE_MS,
@@ -1675,6 +1679,12 @@ impl Combat {
             self.first_ms = Some(now);
         }
         self.last_ms = Some(now);
+        self.last_combat_ms = Some(now);
+    }
+
+    /// When the latest counted damage landed, across fights; None before any.
+    pub fn last_combat_ms(&self) -> Option<i64> {
+        self.last_combat_ms
     }
 
     fn finish(&mut self, now: i64) {

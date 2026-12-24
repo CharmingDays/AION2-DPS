@@ -1833,6 +1833,17 @@ fn main() {
                     tracing::warn!(target: "overlay", "AION 2 exited; could not hide to the tray: {err}");
                 }
             });
+            let idle_handle = handle.clone();
+            handle.listen("combat-idle-hide", move |_| {
+                // No combat for a minute: hide into the tray like closing the overlay does.
+                if idle_handle.state::<tray_watch::TrayWatch>().waiting() {
+                    return;
+                }
+                save_overlay_rect(&idle_handle);
+                if let Err(err) = tray_watch::hide_to_tray(&idle_handle, "no combat for 1 minute") {
+                    tracing::warn!(target: "overlay", "no combat for 1 minute; could not hide to the tray: {err}");
+                }
+            });
             if start_hidden {
                 // After the tray-show listener, so an early failure is not missed.
                 reveal_on_capture_failure(handle.clone(), state.clone());
@@ -1840,6 +1851,7 @@ fn main() {
             open_cube_window(&handle);
             open_buff_window(&handle);
             tray_watch::start_watcher(handle.clone(), state.clone());
+            tray_watch::start_combat_idle_watch(handle.clone(), state.clone());
             std::thread::spawn(migrate::run);
             updater::start_background(handle.clone());
             start_toast_watchdog(handle.clone());

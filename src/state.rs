@@ -474,6 +474,11 @@ impl AppState {
         f(&mut combat)
     }
 
+    /// When the latest counted damage landed, across fights; None before any.
+    pub fn last_combat_ms(&self) -> Option<i64> {
+        self.with_combat(|combat| combat.last_combat_ms())
+    }
+
     pub fn with_capture<T>(&self, f: impl FnOnce(&mut CaptureInfo) -> T) -> T {
         let mut capture = self.capture.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut capture)
