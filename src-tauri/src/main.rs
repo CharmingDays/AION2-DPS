@@ -1263,8 +1263,23 @@ fn reveal_overlay(app: &AppHandle, quiet: bool) {
     note("overlay always on top", window.set_always_on_top(false));
     note("overlay always on top", window.set_always_on_top(true));
     if quiet {
+        // Boss pop-up: show without taking focus from the game.
+        // ShowWindow(SW_SHOWNOACTIVATE) bypasses Tauri, so Tauri still has the
+        // overlay marked hidden after hide_to_tray. The next style change,
+        // which is the click-through toggle when the pointer moves onto or off
+        // the overlay's top bar or border, would then hide it again with no
+        // log line. Showing through Tauri as well marks it visible. The window
+        // is non-activating (WS_EX_NOACTIVATE) for that call, so Tauri's
+        // SW_SHOW does not take focus from the game.
+        #[cfg(windows)]
+        let _ = window.set_focusable(false);
         if !tray_watch::show_no_activate(&window) {
             note("overlay show", window.show());
+        }
+        #[cfg(windows)]
+        {
+            note("overlay show", window.show());
+            let _ = window.set_focusable(true);
         }
     } else {
         note("overlay unminimize", window.unminimize());
