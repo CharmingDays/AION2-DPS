@@ -1505,6 +1505,74 @@ fn persist_auto_saves(app: &AppHandle, state: &Arc<AppState>) {
         });
 }
 
+/// One window's visibility as Tauri reports it, for the popup log.
+struct WindowVisibility {
+    /// visible, minimized, hidden, or missing (no such window).
+    state: &'static str,
+    /// A visibility or minimized read failed.
+    error: bool,
+}
+
+fn window_visibility(app: &AppHandle, label: &str) -> WindowVisibility {
+    let Some(window) = app.get_webview_window(label) else {
+        return WindowVisibility { state: "missing", error: false };
+    };
+    let visible = window.is_visible();
+    let minimized = window.is_minimized();
+    let error = visible.is_err() || minimized.is_err();
+    let state = if minimized.as_ref().copied().unwrap_or(false) {
+        "minimized"
+    } else if visible.unwrap_or(true) {
+        "visible"
+    } else {
+        "hidden"
+    };
+    WindowVisibility { state, error }
+}
+
+/// Log one boss key the first time it is seen: whether the pop-up fired or
+/// was skipped, and the inputs that decided it.
+fn log_popup_decision(
+    detection: Option<&aion2dps::combat::BossDetection>,
+    enabled: bool,
+    hidden: bool,
+    tray: bool,
+    overlay: &WindowVisibility,
+    meter: &WindowVisibility,
+) {
+    let cause = match detection {
+        Some(d) if d.known_boss => "known_boss",
+        _ => "threshold",
+    };
+    let damage = detection.map_or(0, |d| d.damage);
+    let threshold = detection.map_or(0, |d| d.threshold);
+    let vis_error = overlay.error || meter.error;
+    if enabled && hidden {
+        tracing::info!(
+            target: "popup",
+            "popup fired cause={cause} damage={damage} threshold={threshold} overlay={} meter={} tray={tray} popup_on_boss={enabled} vis_error={vis_error}",
+            overlay.state,
+            meter.state
+        );
+    } else {
+        let reason = if !enabled {
+            "popup_off"
+        } else if overlay.state == "visible" {
+            "overlay_visible"
+        } else if meter.state == "visible" {
+            "meter_visible"
+        } else {
+            "not_hidden"
+        };
+        tracing::info!(
+            target: "popup",
+            "popup skipped reason={reason} cause={cause} damage={damage} threshold={threshold} overlay={} meter={} tray={tray} popup_on_boss={enabled} vis_error={vis_error}",
+            overlay.state,
+            meter.state
+        );
+    }
+}
+
 /// Push a snapshot to every window. The payload is the same JSON as `/api/live`.
 fn push_snapshots(app: AppHandle, state: Arc<AppState>, windowless: bool) {
     thread::Builder::new()
@@ -1516,7 +1584,8 @@ fn push_snapshots(app: AppHandle, state: Arc<AppState>, windowless: bool) {
             loop {
                 let live = state.live(now_ms());
                 persist_auto_saves(&app, &state);
-                let keys = state.with_combat(|combat| combat.boss_detection_keys());
+                let detections = state.with_combat(|combat| combat.boss_detections());
+                let keys: Vec<_> = detections.iter().map(|d| d.key).collect();
                 // Use the same restore action as the tray. Never steal focus
                 // when either normal app window is already visible.
                 let hidden = app.state::<tray_watch::TrayWatch>().waiting()
@@ -1525,8 +1594,27 @@ fn push_snapshots(app: AppHandle, state: Arc<AppState>, windowless: bool) {
                             !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false)
                         })
                     });
-                if popup.observe(&keys, !windowless && state.pop_up_on_boss(), hidden) {
-                    let _ = app.emit("boss-show", ());
+                let fresh = popup.observe_new(&keys);
+                let enabled = !windowless && state.pop_up_on_boss();
+                if !fresh.is_empty() {
+                    let tray = app.state::<tray_watch::TrayWatch>().waiting();
+                    let overlay = window_visibility(&app, OVERLAY);
+                    let meter = window_visibility(&app, METER);
+                    for key in &fresh {
+                        log_popup_decision(
+                            detections.iter().find(|d| d.key == *key),
+                            enabled,
+                            hidden,
+                            tray,
+                            &overlay,
+                            &meter,
+                        );
+                    }
+                }
+                if enabled && hidden && !fresh.is_empty() {
+                    if let Err(err) = app.emit("boss-show", ()) {
+                        tracing::warn!(target: "popup", "boss-show emit failed: {err}");
+                    }
                 }
                 // The UI only: live() above still ticks the fight, history and boss
                 // detection whatever is shown. Each window gets only what it reads:
@@ -1627,7 +1715,7 @@ fn init_logging() {
     let console = fmt::layer().with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")));
     let path = window_state::default_path().with_file_name("app.log");
     let file = match app_log::RotatingLog::open(&path) {
-        Ok(log) => Some(fmt::layer().with_ansi(false).with_writer(Mutex::new(log)).with_filter(EnvFilter::new("warn,overlay=info,update=info"))),
+        Ok(log) => Some(fmt::layer().with_ansi(false).with_writer(Mutex::new(log)).with_filter(EnvFilter::new("warn,overlay=info,update=info,popup=info"))),
         Err(err) => {
             eprintln!("could not open {}: {err}", path.display());
             None
@@ -1831,6 +1919,7 @@ fn main() {
             }
             let boss_handle = handle.clone();
             handle.listen("boss-show", move |_| {
+                tracing::info!(target: "popup", "boss-show received");
                 reveal_overlay(&boss_handle, true);
             });
             let show_handle = handle.clone();

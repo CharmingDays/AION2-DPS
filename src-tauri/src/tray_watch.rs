@@ -194,6 +194,84 @@ impl CombatIdle {
     }
 }
 
+/// Compare what the app expects of the overlay (shown, or waiting in the
+/// tray) with Tauri's visible and minimized state and the real Windows
+/// state. Logs only when a mismatch starts and when it ends.
+fn check_overlay_visibility(app: &AppHandle, mismatch: &mut bool) {
+    let waiting = app.state::<TrayWatch>().waiting();
+    let Some(window) = app.get_webview_window("overlay") else {
+        // Not built yet: nothing to compare.
+        if *mismatch {
+            *mismatch = false;
+            tracing::warn!(target: "overlay", "overlay visibility mismatch ended: overlay window is gone");
+        }
+        return;
+    };
+    let tauri_visible = window.is_visible();
+    let tauri_minimized = window.is_minimized();
+    let tauri = match (tauri_visible.as_ref().copied(), tauri_minimized.as_ref().copied()) {
+        (_, Ok(true)) => "minimized",
+        (Ok(true), _) => "visible",
+        (Ok(false), _) => "hidden",
+        (Err(_), _) => "error",
+    };
+    let (windows, iconic) = windows_overlay_state(&window);
+    let tauri_shown = tauri_visible.as_ref().copied().unwrap_or(false)
+        && !tauri_minimized.as_ref().copied().unwrap_or(false);
+    let windows_shown = windows == "visible";
+    let expected_shown = !waiting;
+    let now_mismatch = tauri_shown != expected_shown || windows_shown != expected_shown;
+    if now_mismatch == *mismatch {
+        return;
+    }
+    *mismatch = now_mismatch;
+    let expected = if waiting { "tray" } else { "shown" };
+    if now_mismatch {
+        tracing::warn!(
+            target: "overlay",
+            "overlay visibility mismatch expected={expected} tauri={tauri} windows={windows} minimized={iconic}"
+        );
+    } else {
+        tracing::warn!(
+            target: "overlay",
+            "overlay visibility mismatch ended expected={expected} tauri={tauri} windows={windows} minimized={iconic}"
+        );
+    }
+}
+
+/// The overlay's real Windows state: visible (shown and not minimized),
+/// minimized, or hidden. Also whether it is minimized.
+#[cfg(windows)]
+fn windows_overlay_state(window: &tauri::WebviewWindow) -> (&'static str, bool) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+    }
+    match window.hwnd() {
+        Ok(hwnd) => {
+            let hwnd = hwnd.0 as isize;
+            let (visible, iconic) = unsafe { (IsWindowVisible(hwnd) != 0, IsIconic(hwnd) != 0) };
+            let state = if iconic {
+                "minimized"
+            } else if visible {
+                "visible"
+            } else {
+                "hidden"
+            };
+            (state, iconic)
+        }
+        Err(_) => ("error", false),
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_overlay_state(window: &tauri::WebviewWindow) -> (&'static str, bool) {
+    let iconic = window.is_minimized().unwrap_or(false);
+    let visible = window.is_visible().unwrap_or(false);
+    (if iconic { "minimized" } else if visible { "visible" } else { "hidden" }, iconic)
+}
+
 /// Poll every two seconds and ask main (on its thread) to hide into the tray
 /// after COMBAT_IDLE_HIDE without combat.
 pub fn start_combat_idle_watch(app: AppHandle, state: Arc<AppState>) {
@@ -201,6 +279,7 @@ pub fn start_combat_idle_watch(app: AppHandle, state: Arc<AppState>) {
         .name("aion2dps-combat-idle".into())
         .spawn(move || {
             let mut idle = CombatIdle::default();
+            let mut mismatch = false;
             let start_ms = aion2dps::demo::now_ms();
             loop {
                 thread::sleep(IDLE_POLL);
@@ -219,6 +298,7 @@ pub fn start_combat_idle_watch(app: AppHandle, state: Arc<AppState>) {
                 if idle.poll(now, shown, game_process::aion2_running_cached(), capture_ok, since_combat) {
                     let _ = app.emit("combat-idle-hide", ());
                 }
+                check_overlay_visibility(&app, &mut mismatch);
             }
         })
         .expect("combat idle thread");

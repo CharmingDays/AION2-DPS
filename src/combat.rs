@@ -187,6 +187,17 @@ struct Target {
     stagger: TargetStagger,
 }
 
+/// One boss detection, for the popup log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BossDetection {
+    /// Fight start and target id, as in Combat::boss_detection_keys.
+    pub key: (i64, i32),
+    pub damage: i64,
+    pub threshold: i64,
+    /// The monster table marks this target as a boss.
+    pub known_boss: bool,
+}
+
 /// Stagger in this fight for one target. Points are estimates: the server
 /// sends only the gauge, so each drop is shared out over the hits that
 /// landed since the gauge's previous update.
@@ -1480,6 +1491,30 @@ impl Combat {
                 .monster_type(id)
                 .and_then(monster_names::bundled)
                 .is_some_and(|b| b.boss)
+    }
+
+    /// The boss detections with what the popup log reports about each: the
+    /// damage on that target, the threshold, and whether the monster table
+    /// marks it as a boss.
+    pub fn boss_detections(&self) -> Vec<BossDetection> {
+        let mut found: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|(id, _)| self.target_is_boss(**id))
+            .map(|(id, target)| BossDetection {
+                key: (self.first_ms.unwrap_or(0), *id),
+                damage: target.damage,
+                threshold: self.boss_damage,
+                known_boss: self
+                    .monster_type(*id)
+                    .and_then(monster_names::bundled)
+                    .is_some_and(|b| b.boss),
+            })
+            .collect();
+        if let Some(lock) = &self.locked {
+            found.extend(lock.view.boss_detections());
+        }
+        found
     }
 
     /// Boss detections independent of the selected display mode. Include the
